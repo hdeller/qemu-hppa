@@ -21,6 +21,7 @@
 #include "qapi/error.h"
 #include "qemu/bitops.h"
 #include "qemu/bswap.h"
+#include "qemu/coroutine.h"
 #include "qemu/cutils.h"
 #include "qemu/main-loop.h"
 #include "qemu/module.h"
@@ -105,6 +106,12 @@ struct SCSITapeState {
     /* Exact host-file byte length for raw and qcow2-over-file backends. */
     bool has_exact_len;
     uint64_t exact_len;
+
+    /* Deferred block-graph reconciliation after incoming coroutine load. */
+    QEMUBH *post_load_bh;
+    bool post_load_pending;
+    bool post_load_has_exact_len;
+    uint64_t post_load_exact_len;
 
     /* A medium is present and the drive is loaded. */
     bool loaded;
@@ -1531,12 +1538,18 @@ static bool scsi_tape_cmd_ends_unload_hold(uint8_t opcode)
     }
 }
 
+static void scsi_tape_post_load_bh(void *opaque);
+
 static int32_t scsi_tape_send_command(SCSIRequest *req, uint8_t *buf)
 {
     SCSITapeReq *r = DO_UPCAST(SCSITapeReq, req, req);
     SCSITapeState *s = SCSI_TAPE(req->dev);
     uint8_t *outbuf;
     int buflen = 0;
+
+    if (unlikely(s->post_load_pending && !qemu_in_coroutine())) {
+        scsi_tape_post_load_bh(s);
+    }
 
     if (scsi_tape_xfer_refused(req, buf)) {
         scsi_tape_check_condition(r, SENSE_CODE(INVALID_FIELD));
@@ -1806,8 +1819,24 @@ static void scsi_tape_realize(SCSIDevice *dev, Error **errp)
     s->compression = false;
     s->buffered_mode = true;
 
+    s->post_load_bh = aio_bh_new_guarded(qemu_get_aio_context(),
+                                         scsi_tape_post_load_bh, s,
+                                         &DEVICE(dev)->mem_reentrancy_guard);
+    s->post_load_pending = false;
+
     /* Last, so that is_tray_open never sees a half-initialized device. */
     blk_set_dev_ops(s->qdev.conf.blk, &scsi_tape_block_ops, s);
+}
+
+static void scsi_tape_unrealize(SCSIDevice *dev)
+{
+    SCSITapeState *s = SCSI_TAPE(dev);
+
+    if (s->post_load_bh) {
+        qemu_bh_delete(s->post_load_bh);
+        s->post_load_bh = NULL;
+    }
+    s->post_load_pending = false;
 }
 
 /*
@@ -1829,18 +1858,105 @@ static void scsi_tape_reset(DeviceState *dev)
     s->unload_hold = false;
 }
 
-static int scsi_tape_post_load(void *opaque, int version_id)
+static void scsi_tape_finish_post_load(SCSITapeState *s,
+                                       bool mig_has_exact_len,
+                                       uint64_t mig_exact_len)
+{
+    assert(!qemu_in_coroutine());
+
+    if (s->loaded &&
+        (!s->qdev.conf.blk || !blk_is_inserted(s->qdev.conf.blk))) {
+        s->loaded = false;
+    }
+
+    if (s->loaded) {
+        scsi_tape_note_mount(s);
+        scsi_tape_refresh_exact_length(s);
+        if (mig_has_exact_len) {
+            s->has_exact_len = true;
+            s->exact_len = mig_exact_len;
+        }
+        if (s->has_exact_len && s->pos > s->exact_len) {
+            s->exact_len = s->pos;
+        }
+    } else {
+        s->can_resize = false;
+        s->has_exact_len = false;
+        s->exact_len = 0;
+    }
+}
+
+static void scsi_tape_post_load_bh(void *opaque)
+{
+    SCSITapeState *s = opaque;
+    bool mig_has_exact_len;
+    uint64_t mig_exact_len;
+
+    if (!s->post_load_pending) {
+        return;
+    }
+    mig_has_exact_len = s->post_load_has_exact_len;
+    mig_exact_len = s->post_load_exact_len;
+    s->post_load_pending = false;
+
+    scsi_tape_finish_post_load(s, mig_has_exact_len, mig_exact_len);
+}
+
+static int scsi_tape_pre_load(void *opaque)
 {
     SCSITapeState *s = opaque;
 
-    s->qdev.blocksize = s->block_size;
+    s->has_exact_len = false;
+    s->exact_len = 0;
+    s->post_load_pending = false;
     return 0;
 }
+
+static int scsi_tape_post_load(void *opaque, int version_id)
+{
+    SCSITapeState *s = opaque;
+    bool mig_has_exact_len = s->has_exact_len;
+    uint64_t mig_exact_len = s->exact_len;
+
+    s->qdev.blocksize = s->block_size;
+
+    if (!qemu_in_coroutine()) {
+        s->post_load_pending = false;
+        scsi_tape_finish_post_load(s, mig_has_exact_len, mig_exact_len);
+        return 0;
+    }
+
+    s->post_load_pending = true;
+    s->post_load_has_exact_len = mig_has_exact_len;
+    s->post_load_exact_len = mig_exact_len;
+    qemu_bh_schedule(s->post_load_bh);
+    return 0;
+}
+
+static bool scsi_tape_exact_len_needed(void *opaque)
+{
+    SCSITapeState *s = opaque;
+
+    return s->has_exact_len;
+}
+
+static const VMStateDescription vmstate_scsi_tape_exact_len = {
+    .name = "scsi-tape/exact-len",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = scsi_tape_exact_len_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(has_exact_len, SCSITapeState),
+        VMSTATE_UINT64(exact_len, SCSITapeState),
+        VMSTATE_END_OF_LIST()
+    },
+};
 
 static const VMStateDescription vmstate_scsi_tape = {
     .name = "scsi-tape",
     .version_id = 1,
     .minimum_version_id = 1,
+    .pre_load = scsi_tape_pre_load,
     .post_load = scsi_tape_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_SCSI_DEVICE(qdev, SCSITapeState),
@@ -1859,7 +1975,11 @@ static const VMStateDescription vmstate_scsi_tape = {
         VMSTATE_UINT64(bytes_read, SCSITapeState),
         VMSTATE_UINT64(bytes_written, SCSITapeState),
         VMSTATE_END_OF_LIST()
-    }
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_scsi_tape_exact_len,
+        NULL
+    },
 };
 
 static const Property scsi_tape_properties[] = {
@@ -1882,6 +2002,7 @@ static void scsi_tape_class_init(ObjectClass *klass, const void *data)
     SCSIDeviceClass *sc = SCSI_DEVICE_CLASS(klass);
 
     sc->realize = scsi_tape_realize;
+    sc->unrealize = scsi_tape_unrealize;
     sc->alloc_req = scsi_tape_new_request;
     dc->desc = "virtual SCSI tape drive (SIMH .tap image)";
     device_class_set_props(dc, scsi_tape_properties);
