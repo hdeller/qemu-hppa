@@ -17,6 +17,7 @@
  */
 
 #include "qemu/osdep.h"
+#include <glib/gstdio.h>
 #include "qapi/error.h"
 #include "qemu/bitops.h"
 #include "qemu/bswap.h"
@@ -26,6 +27,9 @@
 #include "qemu/units.h"
 #include "hw/scsi/scsi.h"
 #include "scsi/constants.h"
+#include "block/block-global-state.h"
+#include "block/graph-lock.h"
+#include "block/qapi.h"
 #include "system/block-backend.h"
 #include "hw/block/block.h"
 #include "hw/core/qdev-properties.h"
@@ -40,8 +44,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(SCSITapeState, SCSI_TAPE)
 /* 0 is variable-block mode */
 #define SCSI_TAPE_DEFAULT_BLOCK_SIZE    0
 #define SCSI_TAPE_MIN_BUFLEN            256
-/* Largest data transfer accepted for one command. */
-#define SCSI_TAPE_MAX_XFER              (16 * MiB)
+/* Largest record advertised by READ BLOCK LIMITS and variable transfers. */
+#define SCSI_TAPE_MAX_BLOCK_LEN         (2 * MiB)
+/* Largest total transfer accepted for a fixed-mode READ(6)/WRITE(6). */
+#define SCSI_TAPE_MAX_FIXED_XFER        (16 * MiB)
+/* Largest transfer accepted for non-media commands. */
+#define SCSI_TAPE_MAX_OTHER_XFER        (64 * KiB)
 
 /* Fixed-format sense data bits that scsi_build_sense() leaves clear. */
 #define SENSE_VALID                     0x80    /* byte 0 */
@@ -93,6 +101,10 @@ struct SCSITapeState {
     uint32_t capacity_mb;
     /* The image may be grown (BLK_PERM_RESIZE is held). */
     bool can_resize;
+
+    /* Exact host-file byte length for raw and qcow2-over-file backends. */
+    bool has_exact_len;
+    uint64_t exact_len;
 
     /* A medium is present and the drive is loaded. */
     bool loaded;
@@ -149,16 +161,75 @@ typedef enum {
     TAP_REC_IOERR,
 } SCSITapeRecKind;
 
+static uint64_t scsi_tape_file_length(SCSITapeState *s)
+{
+    BlockBackend *blk = s->qdev.conf.blk;
+    int64_t len;
+
+    if (!blk || !blk_is_inserted(blk)) {
+        return 0;
+    }
+    if (s->has_exact_len) {
+        return s->exact_len;
+    }
+    len = blk_getlength(blk);
+    return len < 0 ? 0 : (uint64_t)len;
+}
+
+static void scsi_tape_refresh_exact_length(SCSITapeState *s)
+{
+    BlockBackend *blk = s->qdev.conf.blk;
+    BlockDriverState *bs;
+    BlockDeviceInfo *info = NULL;
+    GStatBuf st;
+
+    s->has_exact_len = false;
+    s->exact_len = 0;
+    if (!blk || !blk_is_inserted(blk)) {
+        return;
+    }
+    bs = blk_bs(blk);
+    if (!bs) {
+        return;
+    }
+    bdrv_graph_rdlock_main_loop();
+    info = bdrv_block_device_info(blk, bs, false, NULL);
+    bdrv_graph_rdunlock_main_loop();
+    if (!info) {
+        return;
+    }
+    if (info->drv && strcmp(info->drv, "raw") == 0 && info->file) {
+        if (g_stat(info->file, &st) == 0 && S_ISREG(st.st_mode)) {
+            s->has_exact_len = true;
+            s->exact_len = (uint64_t)st.st_size;
+        }
+    } else if (info->drv && strcmp(info->drv, "qcow2") == 0 &&
+               info->backing_file &&
+               g_stat(info->backing_file, &st) == 0 &&
+               S_ISREG(st.st_mode)) {
+        s->has_exact_len = true;
+        s->exact_len = (uint64_t)st.st_size;
+    }
+    qapi_free_BlockDeviceInfo(info);
+}
+
+static void scsi_tape_note_extent(SCSITapeState *s, uint64_t end)
+{
+    if (s->has_exact_len && end > s->exact_len) {
+        s->exact_len = end;
+    }
+}
+
 /* Look at the record header at s->pos without moving. */
 static SCSITapeRecKind scsi_tape_peek_record(SCSITapeState *s,
                                              uint32_t *data_len)
 {
     BlockBackend *blk = s->qdev.conf.blk;
-    int64_t len = blk_getlength(blk);
+    uint64_t len = scsi_tape_file_length(s);
     uint8_t hdr[4];
     uint32_t raw;
 
-    if (len < 0 || s->pos + 4 > (uint64_t)len) {
+    if (s->pos + 4 > len) {
         return TAP_REC_END_MEDIUM;
     }
     if (blk_pread(blk, s->pos, 4, hdr, 0) < 0) {
@@ -308,6 +379,7 @@ static bool scsi_tape_write_record(SCSITapeState *s, const uint8_t *data,
         return false;
     }
     scsi_tape_skip_data(s, len);
+    scsi_tape_note_extent(s, s->pos);
     s->bytes_written += len;
     return true;
 }
@@ -329,6 +401,7 @@ static bool scsi_tape_write_marker(SCSITapeState *s, uint32_t marker)
     } else {
         scsi_tape_skip_gap(s);
     }
+    scsi_tape_note_extent(s, s->pos);
     return true;
 }
 
@@ -346,7 +419,9 @@ static void scsi_tape_mark_end(SCSITapeState *s)
 
     if (scsi_tape_grow(s, s->pos + 4)) {
         stl_le_p(word, TAP_END_MEDIUM);
-        blk_pwrite(s->qdev.conf.blk, s->pos, 4, word, 0);
+        if (blk_pwrite(s->qdev.conf.blk, s->pos, 4, word, 0) >= 0) {
+            scsi_tape_note_extent(s, s->pos + 4);
+        }
     }
 }
 
@@ -358,6 +433,11 @@ static const SCSISense scsi_tape_sense_filemark = {
 
 static const SCSISense scsi_tape_sense_eod = {
     .key = BLANK_CHECK, .asc = 0x00, .ascq = 0x05
+};
+
+/* BEGINNING-OF-PARTITION/MEDIUM DETECTED: reverse SPACE reached BOT. */
+static const SCSISense scsi_tape_sense_bop = {
+    .key = NO_SENSE, .asc = 0x00, .ascq = 0x04
 };
 
 /*
@@ -430,10 +510,16 @@ static void scsi_tape_space(SCSITapeReq *r, uint8_t *cdb)
     SCSISense sense = SENSE_CODE(NO_SENSE);
     uint8_t bits = 0;
     bool stopped = false;
+    bool at_bop = false;
 
     /* Only spacing over blocks (0) and filemarks (1) is implemented. */
     if (code != 0 && code != 1) {
         scsi_tape_check_condition(r, SENSE_CODE(INVALID_FIELD));
+        return;
+    }
+
+    /* SCSI-2 10.2.12: a zero count shall not change logical position. */
+    if (count == 0) {
         return;
     }
 
@@ -487,7 +573,9 @@ static void scsi_tape_space(SCSITapeReq *r, uint8_t *cdb)
 
         if (s->pos < 4) {
             /* Beginning of partition reached. */
+            sense = scsi_tape_sense_bop;
             bits = SENSE_EOM;
+            at_bop = true;
             stopped = true;
             break;
         }
@@ -530,8 +618,13 @@ static void scsi_tape_space(SCSITapeReq *r, uint8_t *cdb)
     }
 
     if (stopped) {
-        /* INFORMATION is the requested count minus the count done. */
-        scsi_tape_check_condition_info(r, sense, bits, count - done);
+        /*
+         * INFORMATION is the unspaced count: non-negative at BOP
+         * (SCSI-2 10.2.12), requested minus done otherwise.
+         */
+        uint32_t residue = at_bop ? (uint32_t)(done - count) :
+                                    (uint32_t)(count - done);
+        scsi_tape_check_condition_info(r, sense, bits, residue);
     }
 }
 
@@ -562,6 +655,12 @@ static int scsi_tape_read6_fixed(SCSITapeReq *r, uint32_t want)
 
         switch (scsi_tape_peek_record(s, &len)) {
         case TAP_REC_DATA:
+            if (len > SCSI_TAPE_MAX_BLOCK_LEN) {
+                sense = SENSE_CODE(READ_ERROR);
+                has_info = false;
+                stopped = true;
+                break;
+            }
             if (!s->join_records && len != s->block_size) {
                 scsi_tape_skip_data(s, len);
                 bits = SENSE_ILI;
@@ -653,6 +752,7 @@ static int scsi_tape_read6_fixed(SCSITapeReq *r, uint32_t want)
 static int scsi_tape_read6_variable(SCSITapeReq *r, uint32_t xfer, bool sili)
 {
     SCSITapeState *s = SCSI_TAPE(r->req.dev);
+    SCSITapeRecKind kind;
     uint32_t len = 0;
     uint32_t n;
     bool over, under, ili = false;
@@ -660,7 +760,12 @@ static int scsi_tape_read6_variable(SCSITapeReq *r, uint32_t xfer, bool sili)
 
     scsi_tape_sync_to_record_boundary(s);
 
-    switch (scsi_tape_peek_record(s, &len)) {
+    /* Erase gaps are neither data blocks nor tape marks (SCSI-2 10.1.4). */
+    while ((kind = scsi_tape_peek_record(s, &len)) == TAP_REC_ERASE_GAP) {
+        scsi_tape_skip_gap(s);
+    }
+
+    switch (kind) {
     case TAP_REC_DATA:
         break;
     case TAP_REC_FILEMARK:
@@ -669,8 +774,7 @@ static int scsi_tape_read6_variable(SCSITapeReq *r, uint32_t xfer, bool sili)
                                        SENSE_FILEMARK, xfer);
         return 0;
     case TAP_REC_ERASE_GAP:
-        scsi_tape_skip_gap(s);
-        return 0;
+        g_assert_not_reached();
     case TAP_REC_END_MEDIUM:
         scsi_tape_check_condition_info(r, scsi_tape_sense_eod,
                                        scsi_tape_eod_bits(s), xfer);
@@ -678,6 +782,11 @@ static int scsi_tape_read6_variable(SCSITapeReq *r, uint32_t xfer, bool sili)
     case TAP_REC_IOERR:
     default:
         scsi_tape_check_condition(r, SENSE_CODE(IO_ERROR));
+        return 0;
+    }
+
+    if (len > SCSI_TAPE_MAX_BLOCK_LEN) {
+        scsi_tape_check_condition(r, SENSE_CODE(READ_ERROR));
         return 0;
     }
 
@@ -818,6 +927,19 @@ static void scsi_tape_write6(SCSITapeReq *r)
     uint32_t xfer = r->req.cmd.xfer;
     uint32_t residue = 0;
 
+    if (!s->loaded) {
+        scsi_tape_check_condition(r, SENSE_CODE(NO_MEDIUM));
+        return;
+    }
+    if (!blk_is_writable(s->qdev.conf.blk)) {
+        scsi_tape_check_condition(r, SENSE_CODE(WRITE_PROTECTED));
+        return;
+    }
+    if (fixed && (s->block_size == 0 || (xfer % s->block_size) != 0)) {
+        scsi_tape_check_condition(r, SENSE_CODE(INVALID_FIELD));
+        return;
+    }
+
     scsi_tape_sync_to_record_boundary(s);
 
     if (fixed) {
@@ -881,6 +1003,9 @@ static void scsi_tape_write_filemarks(SCSITapeReq *r, uint8_t *cdb)
     if (i < count) {
         scsi_tape_check_condition_info(r, scsi_tape_sense_overflow,
                                        SENSE_EOM, count - i);
+    } else if (scsi_tape_early_warning(s)) {
+        scsi_tape_check_condition_info(r, scsi_tape_sense_early_warning,
+                                       SENSE_EOM, 0);
     }
 }
 
@@ -902,6 +1027,9 @@ static void scsi_tape_erase(SCSITapeReq *r, uint8_t *cdb)
                          NULL) != 0) {
             scsi_tape_check_condition(r, SENSE_CODE(IO_ERROR));
             return;
+        }
+        if (s->has_exact_len) {
+            s->exact_len = s->pos;
         }
     } else if (!scsi_tape_write_marker(s, TAP_ERASE_GAP)) {
         scsi_tape_mark_end(s);
@@ -1066,10 +1194,10 @@ static void scsi_tape_emulate_mode_select(SCSITapeReq *r, uint8_t *inbuf,
     buffered = inbuf[ten ? 3 : 2] & TAPE_MODE_HDR_BUF;
     bd_len = ten ? lduw_be_p(&inbuf[6]) : inbuf[3];
 
+    if (idx + bd_len > len) {
+        goto invalid;
+    }
     if (bd_len >= 8) {
-        if (idx + bd_len > len) {
-            goto invalid;
-        }
         block_size = (inbuf[idx + 5] << 16) | (inbuf[idx + 6] << 8) |
                      inbuf[idx + 7];
         if (block_size > 0xffff) {
@@ -1077,6 +1205,14 @@ static void scsi_tape_emulate_mode_select(SCSITapeReq *r, uint8_t *inbuf,
         }
     }
     idx += bd_len;
+
+    /*
+     * PF=0 (SCSI-1 form): apply the header and block descriptor only; do
+     * not parse trailing bytes as SCSI-2 mode pages.
+     */
+    if (!(r->req.cmd.buf[1] & 0x10)) {
+        len = idx;
+    }
 
     while (idx < len) {
         uint8_t page = inbuf[idx] & 0x3f;
@@ -1199,8 +1335,11 @@ static bool scsi_tape_set_medium(SCSITapeState *s, bool load, Error **errp)
         scsi_tape_rewind(s);
         s->loaded = true;
         scsi_tape_note_mount(s);
+        scsi_tape_refresh_exact_length(s);
     } else {
         s->loaded = false;
+        s->has_exact_len = false;
+        s->exact_len = 0;
         scsi_tape_rewind(s);
         /* Hold no permissions while empty; the next image may be read-only */
         blk_set_perm(blk, 0, BLK_PERM_ALL, &error_abort);
@@ -1335,10 +1474,26 @@ static int scsi_tape_emulate_inquiry(SCSITapeReq *r, uint8_t *outbuf)
 
 static int scsi_tape_emulate_read_block_limits(uint8_t *outbuf)
 {
-    /* Maximum block length 0 (not specified), minimum block length 1. */
     memset(outbuf, 0, 6);
+    outbuf[1] = (SCSI_TAPE_MAX_BLOCK_LEN >> 16) & 0xff;
+    outbuf[2] = (SCSI_TAPE_MAX_BLOCK_LEN >> 8) & 0xff;
+    outbuf[3] = SCSI_TAPE_MAX_BLOCK_LEN & 0xff;
     outbuf[5] = 1;
     return 6;
+}
+
+static bool scsi_tape_xfer_refused(const SCSIRequest *req, const uint8_t *buf)
+{
+    switch (buf[0]) {
+    case READ_6:
+    case WRITE_6:
+        if (buf[1] & 0x01) {
+            return req->cmd.xfer > SCSI_TAPE_MAX_FIXED_XFER;
+        }
+        return req->cmd.xfer > SCSI_TAPE_MAX_BLOCK_LEN;
+    default:
+        return req->cmd.xfer > SCSI_TAPE_MAX_OTHER_XFER;
+    }
 }
 
 /* Commands that are answered whether or not a medium is loaded. */
@@ -1383,7 +1538,7 @@ static int32_t scsi_tape_send_command(SCSIRequest *req, uint8_t *buf)
     uint8_t *outbuf;
     int buflen = 0;
 
-    if (req->cmd.xfer > SCSI_TAPE_MAX_XFER) {
+    if (scsi_tape_xfer_refused(req, buf)) {
         scsi_tape_check_condition(r, SENSE_CODE(INVALID_FIELD));
         return 0;
     }
@@ -1475,11 +1630,7 @@ static int32_t scsi_tape_send_command(SCSIRequest *req, uint8_t *buf)
 
     case MODE_SELECT:
     case MODE_SELECT_10:
-        /* PF must be set.  SP is accepted, but nothing is saved. */
-        if (!(buf[1] & 0x10)) {
-            scsi_tape_check_condition(r, SENSE_CODE(INVALID_FIELD));
-            break;
-        }
+        /* PF=0 is handled in scsi_tape_emulate_mode_select(); SP is ignored. */
         if (req->cmd.xfer == 0) {
             break;
         }
@@ -1519,7 +1670,7 @@ static int32_t scsi_tape_send_command(SCSIRequest *req, uint8_t *buf)
         scsi_req_complete(req, GOOD);
         return 0;
     }
-    r->buflen = MAX(r->buflen, (uint32_t)buflen);
+    r->buflen = (uint32_t)buflen;
     return buflen;
 }
 
@@ -1639,6 +1790,9 @@ static void scsi_tape_realize(SCSIDevice *dev, Error **errp)
     s->qdev.blocksize = s->block_size;
     scsi_tape_rewind(s);
     s->loaded = blk_is_inserted(s->qdev.conf.blk);
+    if (s->loaded) {
+        scsi_tape_refresh_exact_length(s);
+    }
     s->removal_prevented = false;
     s->unload_hold = false;
 
