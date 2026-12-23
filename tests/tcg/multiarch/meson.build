@@ -72,6 +72,7 @@ tests += {
   multiarch/'linux/linux-sockopt-filter.c': {},
   multiarch/'linux/linux-sysv-stat-any.c': {},
   multiarch/'linux/linux-test.c': {},
+  multiarch/'linux/linux-zero-len-iovec.c': {},
   multiarch/'linux/proc-openat.c': {},
   multiarch/'linux/proc-openat2.c': {},
   multiarch/'linux/test-vma.c': {},
