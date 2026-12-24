@@ -53,6 +53,23 @@ static int get_pgm_data_si_code(int dxc_code)
     return 0;
 }
 
+static int get_vector_si_code(int vxc)
+{
+    switch (vxc & 0xf) {
+    case 1:
+        return TARGET_FPE_FLTINV;
+    case 2:
+        return TARGET_FPE_FLTDIV;
+    case 3:
+        return TARGET_FPE_FLTOVF;
+    case 4:
+        return TARGET_FPE_FLTUND;
+    case 5:
+        return TARGET_FPE_FLTRES;
+    }
+    return 0;
+}
+
 void cpu_loop(CPUS390XState *env)
 {
     CPUState *cs = env_cpu(env);
@@ -149,6 +166,11 @@ void cpu_loop(CPUS390XState *env)
 
                 sig = TARGET_SIGFPE;
                 n = get_pgm_data_si_code(n);
+                goto do_signal_pc;
+
+            case PGM_VECTOR_PROCESSING:
+                sig = TARGET_SIGFPE;
+                n = get_vector_si_code(env->fpc >> 8);
                 goto do_signal_pc;
 
             default:
