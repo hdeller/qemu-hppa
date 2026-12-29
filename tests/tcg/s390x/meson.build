@@ -90,6 +90,7 @@ tests += {
   'lcbb.c': setup_z13,
   'locfhr.c': setup_z13,
   'vcksm.c': setup_z13,
+  'vector-fpe.c': setup_z13,
   'vstl.c': setup_z13,
   'vrep.c': setup_z13,
   'precise-smc-user.c': setup_z13,

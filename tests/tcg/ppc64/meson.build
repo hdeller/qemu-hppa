@@ -24,10 +24,12 @@ tests += {
   '../ppc64/mffsce.c': {},
   '../ppc64/mtfsf.c': {},
   '../ppc64/non_signalling_xscv.c': {'cc_feat': 'power8'},
+  '../ppc64/segv-code.c': {},
   '../ppc64/signal_save_restore_xer.c': {},
   '../ppc64/test-aes.c': {},
   '../ppc64/vector.c': {'cc_feat': 'power10', 'qemu_args': ['-cpu', 'POWER10']},
   '../ppc64/vsx_f2i_nan.c': {'cc_feat': 'power8'},
+  '../ppc64/wait.c': {'qemu_args': ['-cpu', 'POWER10']},
   '../ppc64/xxspltw.c': {},
   '../multiarch/sha512.c': {
     'exe_name': 'sha512-vector',
