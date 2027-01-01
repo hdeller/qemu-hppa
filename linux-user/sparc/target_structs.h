@@ -52,4 +52,30 @@ struct target_shmid_ds {
     abi_ulong __unused2;
 };
 
+#define TARGET_IPC64_PERM
+struct target_ipc64_perm
+{
+        abi_int        key;
+        abi_uint       uid;
+        abi_uint       gid;
+        abi_uint       cuid;
+        abi_uint       cgid;
+        abi_uint       mode;
+        abi_ushort     __pad2;
+        abi_ushort     seq;
+        abi_uint       __pad3;
+        uint64_t       __unused1;
+        uint64_t       __unused2;
+};
+
+#define TARGET_SEMID64_DS
+struct target_semid64_ds {
+        struct target_ipc64_perm sem_perm;
+        uint64_t        sem_otime;
+        uint64_t        sem_ctime;
+        abi_ulong       sem_nsems;
+        abi_ulong       __unused1;
+        abi_ulong       __unused2;
+};
+
 #endif

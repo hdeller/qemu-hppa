@@ -3902,19 +3902,27 @@ struct target_semid64_ds
 static inline abi_long target_to_host_ipc_perm(struct ipc_perm *host_ip,
                                                abi_ulong target_addr)
 {
-    struct target_ipc_perm *target_ip;
     struct target_semid64_ds *target_sd;
+    typeof(target_sd->sem_perm) *target_ip;
 
     if (!lock_user_struct(VERIFY_READ, target_sd, target_addr, 1))
         return -TARGET_EFAULT;
     target_ip = &(target_sd->sem_perm);
+#ifdef TARGET_IPC64_PERM
+    host_ip->__key = tswap32(target_ip->key);
+#else
     host_ip->__key = tswap32(target_ip->__key);
+#endif
     host_ip->uid = tswap32(target_ip->uid);
     host_ip->gid = tswap32(target_ip->gid);
     host_ip->cuid = tswap32(target_ip->cuid);
     host_ip->cgid = tswap32(target_ip->cgid);
     __get_user(host_ip->mode, &target_ip->mode);
+#ifdef TARGET_IPC64_PERM
+    __get_user(host_ip->__seq, &target_ip->seq);
+#else
     __get_user(host_ip->__seq, &target_ip->__seq);
+#endif
     unlock_user_struct(target_sd, target_addr, 0);
     return 0;
 }
@@ -3922,19 +3930,27 @@ static inline abi_long target_to_host_ipc_perm(struct ipc_perm *host_ip,
 static inline abi_long host_to_target_ipc_perm(abi_ulong target_addr,
                                                struct ipc_perm *host_ip)
 {
-    struct target_ipc_perm *target_ip;
     struct target_semid64_ds *target_sd;
+    typeof(target_sd->sem_perm) *target_ip;
 
     if (!lock_user_struct(VERIFY_WRITE, target_sd, target_addr, 0))
         return -TARGET_EFAULT;
     target_ip = &(target_sd->sem_perm);
+#ifdef TARGET_IPC64_PERM
+    target_ip->key = tswap32(host_ip->__key);
+#else
     target_ip->__key = tswap32(host_ip->__key);
+#endif
     target_ip->uid = tswap32(host_ip->uid);
     target_ip->gid = tswap32(host_ip->gid);
     target_ip->cuid = tswap32(host_ip->cuid);
     target_ip->cgid = tswap32(host_ip->cgid);
     __put_user(host_ip->mode, &target_ip->mode);
+#ifdef TARGET_IPC64_PERM
+    __put_user(host_ip->__seq, &target_ip->seq);
+#else
     __put_user(host_ip->__seq, &target_ip->__seq);
+#endif
     unlock_user_struct(target_sd, target_addr, 1);
     return 0;
 }
@@ -3949,8 +3965,8 @@ static inline abi_long target_to_host_semid_ds(struct semid_ds *host_sd,
     if (target_to_host_ipc_perm(&(host_sd->sem_perm),target_addr))
         return -TARGET_EFAULT;
     host_sd->sem_nsems = tswapal(target_sd->sem_nsems);
-    host_sd->sem_otime = tswapal(target_sd->sem_otime);
-    host_sd->sem_ctime = tswapal(target_sd->sem_ctime);
+    __get_user(host_sd->sem_otime, &target_sd->sem_otime);
+    __get_user(host_sd->sem_ctime, &target_sd->sem_ctime);
     unlock_user_struct(target_sd, target_addr, 0);
     return 0;
 }
@@ -3965,8 +3981,8 @@ static inline abi_long host_to_target_semid_ds(abi_ulong target_addr,
     if (host_to_target_ipc_perm(target_addr,&(host_sd->sem_perm)))
         return -TARGET_EFAULT;
     target_sd->sem_nsems = tswapal(host_sd->sem_nsems);
-    target_sd->sem_otime = tswapal(host_sd->sem_otime);
-    target_sd->sem_ctime = tswapal(host_sd->sem_ctime);
+    __put_user(host_sd->sem_otime, &target_sd->sem_otime);
+    __put_user(host_sd->sem_ctime, &target_sd->sem_ctime);
     unlock_user_struct(target_sd, target_addr, 1);
     return 0;
 }

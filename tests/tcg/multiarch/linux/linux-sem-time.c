@@ -21,17 +21,7 @@ int main(void)
     struct semid_ds ds;
     union semun arg = { .buf = &ds };
     time_t before, after;
-    struct utsname u;
     int id;
-
-    /*
-     * hppa and 32-bit sparc put the high word of each time first, like
-     * 32-bit ppc, but QEMU does not handle them yet.
-     */
-    assert(uname(&u) == 0);
-    if (!strcmp(u.machine, "parisc") || !strcmp(u.machine, "sparc")) {
-        return 0;
-    }
 
     before = time(NULL);
     id = semget(IPC_PRIVATE, 1, IPC_CREAT | 0600);
