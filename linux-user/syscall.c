@@ -4656,11 +4656,15 @@ static abi_long do_ipc(CPUArchState *cpu_env,
         break;
 
     case IPCOP_semctl: {
+#if defined(TARGET_SPARC)
+        ret = do_semctl(first, second, third, ptr);
+#else
         /* The semun argument to semctl is passed by value, so dereference the
          * ptr argument. */
         abi_ulong atptr;
         get_user_ual(atptr, ptr);
         ret = do_semctl(first, second, third, atptr);
+#endif
         break;
     }
 
